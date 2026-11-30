@@ -24,6 +24,8 @@ systemd user services. It has no network server or root experiment runner.
 - Optional NVIDIA/AMD telemetry through [gputop](https://github.com/mcgrof/gputop).
   Samples append to JSONL with bounded in-memory summaries.
 - A MOTD snapshot with username first, description, start/end estimate and run ID.
+- An optional read-only web view (`gpuq web`): the queue as a self-refreshing
+  page and as JSON, standard library only, loopback by default.
 - Completion-time archive selection, SHA-256 verification, and optional local
   removal. Checkpoints are included only when explicitly requested.
 

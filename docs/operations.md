@@ -199,6 +199,33 @@ While a run collects telemetry, each sample is also written to
 Run directories stay private to their owners. The live file is
 best-effort and is left behind when a run ends, hence the stale flag.
 
+## Web view
+
+`gpuq web` serves the same snapshot as a web page that refreshes itself
+and as JSON, using only the standard library. It is read-only: nothing
+on the page submits, cancels or edits a reservation. It listens on the
+loopback address and port 8787 unless the configuration says otherwise:
+
+~~~json
+"web": {"bind": "0.0.0.0", "port": 8787, "refresh_seconds": 10}
+~~~
+
+~~~sh
+gpuq web                     # http://127.0.0.1:8787/ by default
+gpuq web --bind 0.0.0.0 --port 8080
+curl -s http://HOST:8787/snapshot.json
+~~~
+
+Paths: `/` is the HTML page, `/snapshot.json` the schema-versioned view,
+`/healthz` a liveness check. The server rebuilds the snapshot at most
+once per second however many browsers poll it. The process needs the
+same read access to the database and the `live/` directory as any queue
+member, so run it as an account in the queue group; a sample system
+unit with `DynamicUser` and `SupplementaryGroups` is in
+`contrib/systemd/gpuq-web.service`. The page shows user names,
+experiment names and descriptions, so bind beyond loopback only on a
+trusted network, or put an authenticating reverse proxy in front.
+
 A GNOME Shell extension lives in `contrib/gnome-shell-extension`.
 A waybar module:
 

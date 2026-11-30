@@ -63,6 +63,9 @@ def load(path):
             if not isinstance(archive_mount, str) or not Path(archive_mount).is_absolute():
                 raise ValueError("archive_mount must be an absolute path or null")
             Path(archive_root).relative_to(Path(archive_mount))
+    if "web" in data:
+        from .web import validate as validate_web
+        validate_web(data["web"])
     result = {
         **data,
         "path": str(path),

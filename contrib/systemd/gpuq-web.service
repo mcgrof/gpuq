@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+# Read-only web view of the queue. Adjust the paths to your installation
+# and keep the listener on the loopback address unless the host's network
+# is trusted; the page shows user names, experiment names and descriptions.
+[Unit]
+Description=gpuq read-only queue web view
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+SupplementaryGroups=gpuq
+ExecStart=/path/to/installation/bin/gpuq --config /path/to/private/config.json web
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/path/to/local-state
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

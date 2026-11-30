@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from . import archive, motd, runner, snapshot
+from . import archive, motd, runner, snapshot, web
 from .config import account, identifier, load, run_path
 from .store import PREEMPT_REQUEUE, PREEMPT_STOP, PRIORITIES, Store, TERMINAL, new_id
 from .util import local_database
@@ -70,6 +70,10 @@ def parser():
     view.add_argument("--format", choices=("json", "waybar"), default="json")
     banner = commands.add_parser("motd", help="render the queue as a login banner")
     banner.add_argument("--write", metavar="FILE")
+    page = commands.add_parser("web", help="serve a read-only HTML and JSON view of the queue")
+    page.add_argument("--bind", help="address to listen on (default: web.bind or 127.0.0.1)")
+    page.add_argument("--port", type=int, help="TCP port (default: web.port or 8787)")
+    page.add_argument("--verbose", action="store_true", help="log every request")
     for name in ("_worker", "_finalize"):
         commands.add_parser(name, help=argparse.SUPPRESS).add_argument("run_id")
     tandem = commands.add_parser("tandem", help="coordinate FIFO reservations across hosts")
@@ -259,6 +263,8 @@ def execute(args):
                 motd.update(args.write, motd.render(store.jobs()))
         else:
             print(motd.render(store.jobs()), end="")
+    elif args.action == "web":
+        return web.serve(config, bind=args.bind, port=args.port, verbose=args.verbose)
     elif args.action == "_worker":
         return runner.worker(config, args.run_id)
     elif args.action == "_finalize":
