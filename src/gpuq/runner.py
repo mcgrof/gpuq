@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 import contextlib
 import json
+import functools
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -60,6 +62,29 @@ def unit_argument(value):
     return '"' + text.replace("$", "$$").replace("%", "%%") + '"'
 
 
+@functools.lru_cache(maxsize=1)
+def systemd_run_version():
+    try:
+        result = subprocess.run(["systemd-run", "--version"], capture_output=True,
+                                text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    match = re.match(r"systemd (\d+)", result.stdout)
+    return int(match.group(1)) if match else 0
+
+
+def literal_command(arguments):
+    """Return systemd-run options and argv that reach the service unexpanded.
+
+    systemd expands $VAR in a transient unit's command line. From systemd
+    254, --expand-environment=no turns that off; older managers (Debian 12
+    has 252) reject the option, so escape each $ as $$ instead.
+    """
+    if systemd_run_version() >= 254:
+        return ["--expand-environment=no"], list(arguments)
+    return [], [str(value).replace("$", "$$") for value in arguments]
+
+
 def launch(config, job):
     finalizer = launcher() + ["--config", config["path"], "_finalize", job["run_id"]]
     worker = launcher() + ["--config", config["path"], "_worker", job["run_id"]]
@@ -69,8 +94,9 @@ def launch(config, job):
         "--property=UMask=0007", "--property=KillMode=control-group",
         "--property=TimeoutStopSec=30s",
         "--property=ExecStopPost=" + " ".join(unit_argument(value) for value in finalizer),
-        "--expand-environment=no",
-    ] + worker
+    ]
+    options, worker = literal_command(worker)
+    command += options + worker
     # No shell and no uid impersonation: the user's own manager starts the service.
     subprocess.run(command, check=True, timeout=20)
 

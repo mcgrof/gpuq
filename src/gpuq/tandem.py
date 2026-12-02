@@ -238,9 +238,10 @@ def submit(path):
     atomic_json(directory / "manifest.json", value)
     command = ["systemd-run", "--user", "--service-type=exec", "--unit=" + value["unit"],
                "--property=UMask=0077", "--property=KillMode=control-group",
-               "--property=TimeoutStopSec=120s", "--expand-environment=no"]
-    subprocess.run(command + runner.launcher() + ["_tandem-worker", str(directory)],
-                   check=True, timeout=20)
+               "--property=TimeoutStopSec=120s"]
+    options, worker = runner.literal_command(
+        runner.launcher() + ["_tandem-worker", str(directory)])
+    subprocess.run(command + options + worker, check=True, timeout=20)
     return directory
 
 
