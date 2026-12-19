@@ -81,6 +81,16 @@ def load(path):
     if any(not math.isfinite(result[key]) or result[key] < 0.1
            for key in ("poll_seconds", "telemetry_seconds")):
         raise ValueError("poll and telemetry intervals must be at least 0.1 seconds")
+    # Optional limits on the high-priority tier (defaults in store.HIGH_DEFAULTS).
+    for key in ("high_max_minutes", "high_preempt_grace_seconds", "high_per_hour"):
+        if key in data:
+            value = data[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"{key} must be a number")
+            if value < 0 or (value == 0 and key != "high_preempt_grace_seconds"):
+                raise ValueError(f"{key} must be positive")
+            if key == "high_per_hour" and value != int(value):
+                raise ValueError("high_per_hour must be a whole number")
     return result
 
 

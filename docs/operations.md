@@ -14,6 +14,10 @@ also requires an explicit `archive_mount`: use a mounted destination's
 absolute mount point, or explicit `null` for an ordinary local directory.
 Optionally set `archive_source` to verify the precise mounted source.
 
+Optional keys limit the high-priority tier: `high_max_minutes` (5),
+`high_preempt_grace_seconds` (60) and `high_per_hour` (6). See
+[priorities](preemption.md#high-priority).
+
 Choose the resource guard and device-selection environment from the
 NVIDIA or AMD example. Verify device indices/UUIDs on the host. Different
 resource names must refer to distinct devices; declaring the same GPU
@@ -151,10 +155,45 @@ journalctl --user -u gpuq-RUN_ID.service
 gpuq reconcile RUN_ID
 ~~~
 
-Reconciliation refuses active services and busy GPUs. Cancel your own job
+A run that hangs while holding the device, for example a framework that
+stays alive after a worker crashed, is caught by `--idle-minutes` if it was
+submitted with one ([run limits](limits.md)). Reconciliation refuses active services and busy GPUs. Cancel your own job
 through gpuq; never delete another user's row or kill a process just
 because its estimate expired. A reboot does not automatically restart
 experiments; resume from a saved checkpoint as a new run with --parent-run.
+
+gpuq's worker units are transient, so a reboot also removes the workers
+of queued runs. Each user then runs `gpuq relaunch`, which starts a new
+worker for every one of their queued runs whose unit is gone, keeping its
+place in the queue, and leaves live workers alone. `gpuq reconcile` on a
+run that was being preempted requeues it rather than failing it.
+
+## Upgrade a live queue
+
+Upgrading gpuq does not stop running or queued jobs. Each job's unit runs
+the interpreter and script path recorded when it was launched, so:
+
+1. Install the new version into a **new** installation directory and
+   point the shared `gpuq` command at it. Do not overwrite or remove the
+   old directory while any unit launched from it is still alive
+   (`systemctl --user list-units 'gpuq-*'` for each queue member): its
+   workers, finalizers and requeued units keep using it.
+2. The database schema migrates itself on first use by the new version:
+   `ALTER TABLE ... ADD COLUMN` for any missing column, with defaults. It
+   is additive; older clients keep working against the wider table. There
+   is no manual migration step and no downgrade step.
+3. Running jobs keep running under the old code until they finish. Old
+   workers do not know newer priorities: they honor a high job's
+   preemption request with their own grace period, and an old waiting
+   worker treats a high job like a normal one when it checks whether it
+   heads the queue. These effects end as the old jobs drain.
+4. After the switch, each queue member runs `gpuq relaunch` (safe to
+   repeat), then checks `gpuq status`. Every queued run should have a
+   live worker: `systemctl --user is-active <unit>` for the unit
+   `gpuq show RUN_ID` reports.
+
+Configuration keys added by a release are optional; their defaults apply
+until the operator sets them.
 
 ## Validate without using a GPU
 
@@ -188,7 +227,8 @@ ssh node-a 'GPUQ_CONFIG=/path/to/config.json gpuq snapshot'
 ~~~
 
 Schema 1 contains `host`, `generated_at` and one entry per resource with
-`active` (the running or needs-review run), the FIFO `queue` with
+`active` (the running or needs-review run), the `queue` in claim order
+(high, normal, low; each entry has `priority` and `preempt_requested`) with
 `position`, estimated `expected_end` and `remaining_seconds`, and
 `telemetry`: the latest device-wide gputop sample, with `age_seconds`
 and a `stale` flag. Fields may be added within a schema version;

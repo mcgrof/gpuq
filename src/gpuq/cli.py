@@ -14,7 +14,7 @@ from pathlib import Path
 from . import __version__
 from . import archive, motd, runner, snapshot, web
 from .config import account, identifier, load, run_path
-from .store import PREEMPT_REQUEUE, PREEMPT_STOP, PRIORITIES, Store, TERMINAL, new_id
+from .store import HIGH_DEFAULTS, PREEMPT_REQUEUE, PREEMPT_STOP, PRIORITIES, Store, TERMINAL, new_id
 from .util import local_database
 
 
@@ -34,12 +34,23 @@ def parser():
     submit.add_argument("--parent-run", type=identifier)
     submit.add_argument("--cwd", default=str(Path.cwd()))
     submit.add_argument("--priority", choices=PRIORITIES, default="normal",
-                        help="low: runs only when no normal job waits, and yields to one that arrives")
+                        help="high: short interactive jobs (at most %g min by default, enforced as a "
+                             "timeout); claims before every normal and low job and makes the running "
+                             "job checkpoint and requeue within about a minute. One unfinished high job "
+                             "per user. low: runs only when no normal job waits, and yields to one that "
+                             "arrives" % HIGH_DEFAULTS["high_max_minutes"])
     submit.add_argument("--preempt-signal", default="SIGUSR1",
                         help="signal sent to the payload's main process when it must yield (or none); "
                              "$GPUQ_PREEMPT_FILE appears either way")
     submit.add_argument("--preempt-grace-minutes", type=float, default=15,
                         help="time from the preemption notice to termination")
+    submit.add_argument("--timeout-minutes", type=float,
+                        help="terminate the payload after this long (per attempt); the run fails")
+    submit.add_argument("--idle-minutes", type=float,
+                        help="terminate the payload once the device has stayed at or below --idle-percent "
+                             "utilization this long (needs telemetry); the run fails")
+    submit.add_argument("--idle-percent", type=float, default=5,
+                        help="utilization at or below which the device counts as idle (default 5)")
     submit.add_argument("command", nargs=argparse.REMAINDER)
     status = commands.add_parser("status", help="show current reservations")
     status.add_argument("--json", action="store_true")
@@ -53,8 +64,12 @@ def parser():
     preempt = commands.add_parser("preempt", help="ask a running job to checkpoint and exit; it is requeued")
     preempt.add_argument("run_id")
     preempt.add_argument("--stop", action="store_true", help="do not requeue: end the run as cancelled")
-    recover = commands.add_parser("reconcile", help="recover your inactive run after an interrupted finalizer")
+    recover = commands.add_parser("reconcile", help="recover your inactive run after an interrupted finalizer; "
+                                  "a run with a pending preemption is requeued")
     recover.add_argument("run_id")
+    restart = commands.add_parser("relaunch", help="start a new worker for your queued runs whose service is "
+                                  "gone (after a reboot or upgrade); their queue place is kept")
+    restart.add_argument("run_ids", nargs="*", metavar="RUN_ID", help="default: all your queued runs")
     for name in ("pin", "unpin"):
         commands.add_parser(name, help="control automatic archive eligibility").add_argument("run_id")
     estimate = commands.add_parser("estimate", help="update your run's remaining time estimate")
@@ -102,7 +117,8 @@ def print_jobs(jobs, as_json):
 
 def submit_job(config, *, experiment, resource, description, expected_minutes,
                command, cwd, parent_run=None, run_id=None, prepare=None, priority="normal",
-               preempt_signal="SIGUSR1", preempt_grace_minutes=15):
+               preempt_signal="SIGUSR1", preempt_grace_minutes=15, timeout_minutes=None,
+               idle_minutes=None, idle_percent=5):
     store = Store(config["database"])
     user = account()
     if user["uid"] == 0:
@@ -130,12 +146,19 @@ def submit_job(config, *, experiment, resource, description, expected_minutes,
     run_id = run_id or new_id()
     directory = run_path(config, user, experiment, run_id)
     directory.mkdir(parents=True, exist_ok=False, mode=0o700)
-    job = store.submit(
-        user=user, resource=resource, description=description or experiment,
-        experiment_id=experiment, command=command, cwd=cwd, run_dir=directory,
-        expected_seconds=expected_minutes * 60, run_id=run_id, parent_run_id=parent_run,
-        priority=priority, preempt_signal=preempt_signal, preempt_grace_seconds=preempt_grace_minutes * 60,
-    )
+    try:
+        job = store.submit(
+            user=user, resource=resource, description=description or experiment,
+            experiment_id=experiment, command=command, cwd=cwd, run_dir=directory,
+            expected_seconds=expected_minutes * 60, run_id=run_id, parent_run_id=parent_run,
+            priority=priority, preempt_signal=preempt_signal, preempt_grace_seconds=preempt_grace_minutes * 60,
+            timeout_seconds=None if timeout_minutes is None else timeout_minutes * 60,
+            idle_seconds=None if idle_minutes is None else idle_minutes * 60, idle_percent=idle_percent,
+            high_limits=runner.high_limits(config),
+        )
+    except (ValueError, sqlite3.Error):
+        directory.rmdir()  # a refused submission (such as an exhausted high quota) leaves nothing behind
+        raise
     try:
         if prepare is not None:
             prepare(job)
@@ -184,7 +207,8 @@ def execute(args):
             description=args.description, expected_minutes=args.expected_minutes,
             command=args.command, cwd=args.cwd, parent_run=args.parent_run,
             priority=args.priority, preempt_signal=args.preempt_signal,
-            preempt_grace_minutes=args.preempt_grace_minutes,
+            preempt_grace_minutes=args.preempt_grace_minutes, timeout_minutes=args.timeout_minutes,
+            idle_minutes=args.idle_minutes, idle_percent=args.idle_percent,
         )
         print(job["run_id"])
     elif args.action in ("status", "history"):
@@ -217,9 +241,20 @@ def execute(args):
             raise ValueError("service is still active or its state is unknown")
         if not runner.guard_idle(config["resources"][job["resource"]]):
             raise ValueError("GPU is still occupied; reservation is retained")
+        if job["preempt_requested"] == PREEMPT_REQUEUE and not job["cancel_requested"]:
+            # A preempted run is restarted, never dropped, even when its finalizer was interrupted.
+            runner.requeue(config, store, job)
+            print(args.run_id)
+            return 0
         state = "cancelled" if job["cancel_requested"] else "failed"
         store.finish(args.run_id, os.getuid(), state=state, service_result="reconciled")
         runner.manifest(config, store, args.run_id)
+    elif args.action == "relaunch":
+        mine = [job["run_id"] for job in store.jobs()
+                if job["uid"] == os.getuid() and job["state"] == "queued" and not job["cancel_requested"]]
+        for run_id in args.run_ids or mine:
+            unit = runner.relaunch(config, store, run_id)
+            print(f"{run_id}\t" + (f"relaunched as {unit}" if unit else "worker still running"))
     elif args.action in ("pin", "unpin"):
         store.pin(args.run_id, os.getuid(), args.action == "pin")
     elif args.action == "estimate":

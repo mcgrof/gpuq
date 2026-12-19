@@ -11,6 +11,8 @@ from pathlib import Path
 
 from .util import atomic_json
 
+RANK = {"high": 0, "low": 2}
+
 SCHEMA = 1
 ACTIVE = {"running", "needs_review"}
 
@@ -48,9 +50,9 @@ def read_live(config, resource, instant):
 
 def schedule(jobs, instant):
     """Yield (job, expected_end) for unfinished jobs: active first, then in claim order
-    (normal before low priority, FIFO within each)."""
+    (high, normal, then low priority, FIFO within each)."""
     cursors = {}
-    order = lambda row: (row["state"] not in ACTIVE, row.get("priority") == "low", row["seq"])
+    order = lambda row: (row["state"] not in ACTIVE, RANK.get(row.get("priority"), 1), row["seq"])
     for job in sorted(jobs, key=order):
         if job["state"] in {"completed", "failed", "cancelled"}:
             continue
@@ -108,11 +110,13 @@ def waybar(view):
         if active:
             parts.append(slot["name"] + (f" {util:.0f}%" if isinstance(util, (int, float)) else ""))
         lines.append(f"{slot['name']}: " + (
-            f"{active['username']} {active['experiment_id']} "
+            f"{active['username']} {active['experiment_id']}"
+            f"{' [' + active['priority'] + ']' if active['priority'] != 'normal' else ''} "
             f"({active['remaining_seconds'] // 60} min left, {active['state']})" if active else "idle"
         ))
         for job in slot["queue"]:
-            lines.append(f"  {job['position']}. {job['username']} {job['experiment_id']}")
+            mark = f" [{job['priority']}]" if job["priority"] != "normal" else ""
+            lines.append(f"  {job['position']}. {job['username']} {job['experiment_id']}{mark}")
     text = (" ".join(parts) or "idle") + (f" +{waiting}" if waiting else "")
     return {
         "text": text,

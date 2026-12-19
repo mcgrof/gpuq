@@ -18,8 +18,8 @@ def field(text):
 
 def state(job):
     text = job["state"]
-    if job.get("priority") == "low":
-        text += " (low)"
+    if job.get("priority") in ("low", "high"):
+        text += f" ({job['priority']})"
     if job.get("preempt_requested"):
         text += " yielding"
     return text

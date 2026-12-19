@@ -31,7 +31,8 @@ function number(value, digits = 0) {
 
 // One menu line for a queued job. Low-priority jobs are marked and kept
 // terse (their start estimate is speculative, as any normal job preempts
-// them); normal jobs carry their position and an estimated start.
+// them); normal and high jobs carry their position and an estimated start,
+// and high jobs (which claim first) are marked with an up arrow.
 function queueLine(job) {
     if (job.priority === 'low') {
         let tag = job.cancel_requested ? ' · cancelling' : job.preempt_requested ? ' · yielding' : '';
@@ -39,7 +40,8 @@ function queueLine(job) {
     }
     let tail = job.cancel_requested ? 'cancelling'
         : `starts in ~${minutes(job.remaining_seconds - job.expected_seconds)}`;
-    return `    ${job.position}. ${job.username} · ${job.experiment_id} — ${tail}`;
+    let mark = job.priority === 'high' ? ' ↑high' : '';
+    return `    ${job.position}. ${job.username} · ${job.experiment_id}${mark} — ${tail}`;
 }
 
 function queueSummary(normal, low) {
@@ -164,7 +166,7 @@ class GpuqButton extends PanelMenu.Button {
                 let active = slot.active;
                 if (active) {
                     parts.push(util === null ? name : `${name} ${util}%`);
-                    let flag = active.priority === 'low' ? ' ↓low' : '';
+                    let flag = active.priority === 'low' ? ' ↓low' : active.priority === 'high' ? ' ↑high' : '';
                     let state = active.cancel_requested ? ' [cancelling]'
                         : active.preempt_requested ? ' [yielding]'
                         : active.state === 'running' ? '' : ` [${active.state}]`;
