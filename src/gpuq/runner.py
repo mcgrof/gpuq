@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from .config import account, run_path
-from .store import PREEMPT_STOP, Store, now
+from .store import HIGH_DEFAULTS, PREEMPT_STOP, Store, now
 from .telemetry import Telemetry
 from .util import atomic_json
 
@@ -77,6 +77,30 @@ def launch(config, job):
 
 def preempt_file(job):
     return Path(job["run_dir"]) / "preempt.json"
+
+
+def high_limits(config):
+    """The deployment's high-tier limits (config keys override store.HIGH_DEFAULTS)."""
+    return {key: config.get(key, value) for key, value in HIGH_DEFAULTS.items()}
+
+
+def effective_limits(config, job):
+    """The run's limits as the worker enforces them. A high-priority run always has its timeout
+    capped at high_max_minutes, even if its row was written by an older client or by hand."""
+    if job["priority"] != "high":
+        return job
+    cap = high_limits(config)["high_max_minutes"] * 60
+    timeout = job.get("timeout_seconds")
+    return {**job, "timeout_seconds": cap if not timeout else min(timeout, cap)}
+
+
+def preemption_grace(job):
+    """Seconds the payload gets after a preemption notice: its own grace, or the shorter one a
+    waiting high-priority job asked for."""
+    grace = job["preempt_grace_seconds"]
+    if job.get("yield_grace_seconds") is not None:
+        grace = min(grace, job["yield_grace_seconds"])
+    return grace
 
 
 def limit_reached(job, elapsed, idle):
@@ -156,14 +180,15 @@ def worker(config, run_id):
             store.heartbeat(run_id, os.getuid())
             if guard_idle(resource) and store.claim(run_id, os.getuid()):
                 break
-            preempted = store.preempt_for(run_id, os.getuid())
+            preempted = store.preempt_for(
+                run_id, os.getuid(), high_limits(config)["high_preempt_grace_seconds"])
             if preempted:
-                print(f"gpuq {run_id}: asked low-priority {preempted} to yield", flush=True)
+                print(f"gpuq {run_id}: asked {preempted} to yield; it will be requeued", flush=True)
             time.sleep(config["poll_seconds"])
         if stopping:
             exit_code = 130
             return 130
-        job = store.get(run_id)
+        job = effective_limits(config, store.get(run_id))
         # A second process check catches an unregistered job racing the queue.
         if not guard_idle(resource):
             raise RuntimeError("GPU became occupied before launch")
@@ -190,6 +215,7 @@ def worker(config, run_id):
             )
             last_heartbeat = 0
             deadline = None
+            notified_grace = float("inf")
             launched = time.monotonic()
             while process.poll() is None:
                 if time.monotonic() - last_heartbeat >= config["poll_seconds"]:
@@ -197,15 +223,20 @@ def worker(config, run_id):
                     last_heartbeat = time.monotonic()
                     current = store.get(run_id)
                     stopping = stopping or bool(current["cancel_requested"])
-                    if current["preempt_requested"] > preempting:
-                        preempting = current["preempt_requested"]
-                        grace = current["preempt_grace_seconds"]
-                        deadline = deadline or time.monotonic() + grace
+                    grace = preemption_grace(current)
+                    # A new request, or a shorter grace because a high-priority job now waits.
+                    if current["preempt_requested"] > preempting or (
+                            current["preempt_requested"] and grace < notified_grace):
+                        first = not preempting
+                        preempting = max(preempting, current["preempt_requested"])
+                        notified_grace = grace
+                        cutoff = time.monotonic() + grace
+                        deadline = cutoff if deadline is None else min(deadline, cutoff)
                         atomic_json(preempt_file(job), {
                             "requested_at": now(), "grace_seconds": grace,
                             "mode": "stop" if preempting == PREEMPT_STOP else "requeue",
                         })
-                        if preempt_signal != "none":
+                        if first and preempt_signal != "none":
                             with contextlib.suppress(ProcessLookupError):
                                 process.send_signal(signal.Signals[preempt_signal])
                         print(f"gpuq {run_id}: preemption requested; {grace:.0f} s to checkpoint", flush=True)
@@ -213,7 +244,8 @@ def worker(config, run_id):
                     print(f"gpuq {run_id}: preemption grace expired; terminating", flush=True)
                     stopping = stopping or "grace"
                 # Once a preemption notice arrives its grace period decides, so the run is requeued.
-                if not stopping and not preempting:
+                # A high-priority run keeps its capped timeout regardless.
+                if not stopping and (not preempting or job["priority"] == "high"):
                     limit = limit_reached(job, time.monotonic() - launched, monitor.idle_seconds())
                     if limit:
                         if limit == "timeout":
@@ -282,6 +314,15 @@ def finalize(config, run_id):
     print(f"gpuq {run_id}: {state}", flush=True)
 
 
+def unit_state(job):
+    """The unit's systemd LoadState ("not-found" proves it was never created), or None if unknown."""
+    check = subprocess.run(
+        ["systemctl", "--user", "show", job["unit"], "-p", "LoadState", "--value"],
+        text=True, capture_output=True, timeout=10,
+    )
+    return check.stdout.strip() if check.returncode == 0 else None
+
+
 def requeue(config, store, job):
     """A preempted run goes back to the queue under a fresh unit (this one is still in stop-post),
     in its own run directory, so the payload can resume from $GPUQ_RUN_DIR/checkpoints."""
@@ -290,16 +331,42 @@ def requeue(config, store, job):
     manifest(config, store, run_id)
     job = store.get(run_id)
     try:
-        launch(config, job)
+        # The run must come back: retry a transient systemd-run failure before giving up.
+        for attempt in range(3):
+            try:
+                launch(config, job)
+                break
+            except subprocess.CalledProcessError:
+                if attempt == 2 or unit_state(job) != "not-found":
+                    raise
+                time.sleep(2)
     except Exception:
-        check = subprocess.run(
-            ["systemctl", "--user", "show", job["unit"], "-p", "LoadState", "--value"],
-            text=True, capture_output=True, timeout=10,
-        )
-        if check.returncode == 0 and check.stdout.strip() == "not-found":
+        if unit_state(job) == "not-found":
             store.finish(run_id, os.getuid(), state="failed", service_result="requeue-launch-failed")
         else:
             store.review(run_id, os.getuid(), "requeued service launch result was ambiguous")
         manifest(config, store, run_id)
         raise
     print(f"gpuq {run_id}: preempted and requeued as {job['unit']}", flush=True)
+
+
+LIVE_UNIT_STATES = {"active", "activating", "deactivating", "reloading", "refreshing"}
+
+
+def relaunch(config, store, run_id):
+    """Start a new worker for the owner's queued run if its unit is gone. Returns the new unit, or
+    None when the existing worker is still alive."""
+    job = own_job(config, store, run_id)
+    if job["state"] != "queued" or job["cancel_requested"]:
+        raise ValueError(f"{run_id} is not waiting in the queue")
+    state = subprocess.run(
+        ["systemctl", "--user", "show", job["unit"], "-p", "ActiveState", "--value"],
+        text=True, capture_output=True, check=True, timeout=10,
+    ).stdout.strip()
+    if state in LIVE_UNIT_STATES:
+        return None
+    unit = f"gpuq-{run_id}-q{int(time.time())}.service"
+    store.relaunch(run_id, os.getuid(), unit)
+    manifest(config, store, run_id)
+    launch(config, store.get(run_id))
+    return unit

@@ -19,8 +19,11 @@ Submission assigns an increasing FIFO sequence. A claim uses BEGIN
 IMMEDIATE, checks the first waiting row, and transitions it to running.
 A partial unique index enforces at most one running/review row per
 resource. Estimates and wall-clock timestamps do not determine order,
-except that every normal-priority job claims before any low-priority one
-(see [preemption](preemption.md)).
+except for priority tiers: high-priority jobs claim before normal ones,
+and normal before low (see [priorities and preemption](preemption.md)).
+A high job may make the running job yield, but the yielding job keeps
+the device until its unit has drained, so one run holds a resource at
+any time.
 
 The database lives on local disk. Queue participants share a setgid state
 directory through a Unix group or explicit ACLs. WAL and busy timeouts

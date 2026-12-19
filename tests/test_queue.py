@@ -130,7 +130,8 @@ class QueueTests(unittest.TestCase):
         db = None
         store = Store(path)
         row = store.get("old")
-        self.assertEqual((row["priority"], row["preempt_requested"], row["requeues"]), ("normal", 0, 0))
+        self.assertEqual((row["priority"], row["preempt_requested"], row["requeues"], row["yield_grace_seconds"]),
+                         ("normal", 0, 0, None))
 
     def test_fifo_and_durable_history(self):
         self.submit("first")

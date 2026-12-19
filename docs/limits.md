@@ -14,7 +14,9 @@ gpuq submit --experiment demo --expected-minutes 20 \
 - `--idle-minutes N` ends the payload once the device has stayed at or below
   `--idle-percent` utilization (default 5) for N minutes in a row.
 
-Both are per run, and neither is set by default. When a limit is reached, the
+Both are per run, and neither is set by default, except that every
+high-priority run gets a timeout of at most `high_max_minutes` (5 by
+default; see [priorities](preemption.md#high-priority)). When a limit is reached, the
 worker records a `limit_reached` event, terminates the payload's main process
 and exits. systemd then drains the rest of the unit's process tree, exactly as
 for a cancellation. The run ends `failed`, with `service_result` set to
@@ -42,4 +44,5 @@ treated as idle. The timeout needs no telemetry.
 Limits apply per attempt. A preempted low-priority run that is requeued
 starts a fresh timeout and idle clock. Once a preemption notice arrives,
 the limits stop applying to that attempt: the grace period decides, and
-the run is requeued rather than failed.
+the run is requeued rather than failed. A high-priority run is the
+exception: its timeout keeps applying.

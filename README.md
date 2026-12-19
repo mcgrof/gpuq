@@ -22,6 +22,10 @@ systemd user services. It has no network server or root experiment runner.
   watchdog that ends a run whose device stays unused, such as a hung job.
 - [Low-priority jobs](docs/preemption.md) that yield to normal ones: the payload
   gets a signal and a notice file, checkpoints, and is requeued to resume.
+- [High-priority jobs](docs/preemption.md#high-priority) for short interactive
+  work: they start within about a minute by making the running job
+  checkpoint and requeue at the front of its tier. They are capped at 5
+  minutes (enforced as a timeout), one per user at a time.
 - [Tandem reservations](docs/tandem.md) with multi-host start barriers and renewable leases.
 - Optional NVIDIA/AMD telemetry through [gputop](https://github.com/mcgrof/gputop).
   Samples append to JSONL with bounded in-memory summaries.
@@ -85,6 +89,9 @@ gpuq history --experiment image-classifier
 gpuq show RUN_ID
 gpuq estimate RUN_ID --remaining-minutes 30
 gpuq cancel RUN_ID
+# A short interactive job: claims first, starts within about a minute.
+gpuq submit --experiment image-classifier --priority high --expected-minutes 3 \
+  -- "$TRAINING_PYTHON" eval_one_batch.py
 ```
 
 The expected end is an estimate. It does not impose a timeout or cancel an
